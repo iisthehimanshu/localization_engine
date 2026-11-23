@@ -9,7 +9,9 @@ import 'package:flutter/services.dart';
 import 'package:localization_engine/src/GPS/GPSBuffer.dart';
 import 'package:localization_engine/src/PeakValleyDetector.dart';
 import 'package:localization_engine/src/config/config.dart';
-import 'package:localization_engine/src/localizationAlgorithm/ble_position_estimator.dart';
+import 'package:localization_engine/src/iway_fusion/iway_fusion.dart' as iw;
+import 'package:localization_engine/src/localizationAlgorithm/iway_fusion_estimator.dart';
+import 'package:localization_engine/src/localizationAlgorithm/iway_venue_maps.dart';
 import 'package:localization_engine/src/localization_mode.dart';
 import 'package:localization_engine/src/network/api/UserTrackingWebSocket.dart';
 import 'package:localization_engine/src/network/venue_beacons.dart';
@@ -28,6 +30,10 @@ export 'package:adapter_manager/adapter_manager.dart';
 /// so consumers can render or diagnose the configured beacons directly.
 export 'src/network/model/beaconData.dart';
 export 'src/localization_mode.dart';
+
+/// The indoor positioning algorithms a host can pick from; see
+/// [LocalizationEngine.setIwayFusionMode].
+export 'src/iway_fusion/iway_fusion.dart' show EstimatorMode;
 
 /// The scan-source port and its resolver are part of the package's contract:
 /// a host embedding this engine needs to know where readings come from, and
@@ -123,33 +129,62 @@ class LocalizationEngine {
   int _runId = 0;
   final detector = PeakValleyDetector(historySize: 4);
 
-  /// When `true`, indoor positions are resolved with [BLEPositionEstimator]
-  /// (softmax-weighted centroid + EMA smoothing). When `false`, the engine
-  /// falls back to the original [NearestBeaconResolver]. Flip this to switch
-  /// algorithms.
+  /// When `true`, indoor positions are resolved with [IwayFusionEstimator]
+  /// (the iway_fusion engine). When `false`, the engine falls back to the
+  /// original [NearestBeaconResolver]. Flip this to switch algorithms.
   bool useBLEPositionEstimator = true;
 
-  /// Persistent estimator instance so its rolling window / EMA state survives
-  /// across collection windows. Lazily created once the beacon map is loaded.
-  BLEPositionEstimator? _positionEstimator;
+  iw.EstimatorMode _iwayFusionMode = iw.EstimatorMode.graphEkf;
+
+  /// Which iway_fusion algorithm indoor positions come from:
+  ///   * [EstimatorMode.graphEkf] (default): graph localiser + EKF, kept on
+  ///     the waypoint graph; holds the path when beacons are dead.
+  ///   * [EstimatorMode.ekf]: extended Kalman filter, wall-aware.
+  ///   * [EstimatorMode.fused]: steps pulled toward the BLE position.
+  ///   * [EstimatorMode.pf]: particle filter (the most CPU per tick).
+  ///   * [EstimatorMode.ble]: BLE-only centroid with smoothing.
+  ///
+  /// Assigning it is the same as calling [setIwayFusionMode].
+  iw.EstimatorMode get iwayFusionMode => _iwayFusionMode;
+  set iwayFusionMode(iw.EstimatorMode mode) => setIwayFusionMode(mode);
+
+  /// Switches the indoor positioning algorithm, effective from the next
+  /// position: both [userLocation]'s and [estimatorLocationStream]'s
+  /// estimators are rebuilt with [mode]. Scanning keeps running; the new
+  /// estimator starts from an empty BLE window, so its first position comes a
+  /// second or two later. Setting the current mode does nothing.
+  void setIwayFusionMode(iw.EstimatorMode mode) {
+    if (mode == _iwayFusionMode) return;
+    _iwayFusionMode = mode;
+    // The main loop builds its estimator lazily on its next tick.
+    _positionEstimator = null;
+    if (_estimatorStreamEstimator != null) resetEstimatorStream();
+    print('LocalizationEngine: indoor positioning now uses ${mode.name}');
+  }
+
+  /// Persistent estimator instance so its rolling window / filter state
+  /// survives across collection windows. Lazily created once the beacon map
+  /// is loaded.
+  IwayFusionEstimator? _positionEstimator;
+
+  /// Each building's walls, waypoint graph and lifts / escalators, for
+  /// iway_fusion. Loaded in the background after the beacon map (see
+  /// [_loadVenueMaps]); until then, and for buildings with no map data,
+  /// positions are computed without them.
+  Map<String, iw.BuildingMap> _buildingMaps = const {};
+  String? _buildingMapsVenue;
 
   bool _isWalking = false;
 
   /// Whether the integrating app currently considers the user to be walking /
-  /// navigating. Forwarded to [BLEPositionEstimator.update] as its `walking`
-  /// override, which picks the walking (responsive) vs. stationary (heavily
-  /// smoothed) filtering profile.
+  /// navigating.
   ///
-  /// Defaults to `false`; toggle it at runtime with [setWalking].
+  /// iway_fusion takes walking from step events, so this no longer changes
+  /// the indoor position; it is kept for API compatibility.
   bool get isWalking => _isWalking;
 
-  /// Sets the walking/stationary hint used by [BLEPositionEstimator].
-  ///
-  /// Call this from the app whenever navigation starts or stops, e.g.
-  /// `engine.setWalking(true)` when a route begins and
-  /// `engine.setWalking(false)` when it ends or the user goes idle. The new
-  /// value applies to the next position update on both the main location loop
-  /// and [estimatorLocationStream].
+  /// Sets [isWalking]. Kept for API compatibility; it does not change the
+  /// indoor position.
   void setWalking(bool walking) {
     _isWalking = walking;
   }
@@ -245,6 +280,10 @@ class LocalizationEngine {
     // Reset internal state
     _localization = null;
     _positionEstimator = null;
+    if (_buildingMapsVenue != venueName) {
+      _buildingMapsVenue = null;
+      _buildingMaps = const {};
+    }
     _gpsBuffer.clear();
 
     // Ensure the WebSocket is connected (no-op if it already is)
@@ -386,6 +425,37 @@ class LocalizationEngine {
       beacons: _beacons,
     );
     await _localization!.parseBeaconMap(_venueName);
+    _loadVenueMaps();
+  }
+
+  /// Loads each building's map for iway_fusion in the background and, once
+  /// it arrives, rebuilds the estimators so they use it.
+  ///
+  /// Skipped when the engine was handed its beacons (the background isolate),
+  /// because loading reads Data_Repository's cache, which only the main
+  /// isolate may open. Those positions are computed without maps.
+  void _loadVenueMaps() {
+    final localization = _localization;
+    if (_beacons != null || localization == null) return;
+    final venue = _venueName;
+    if (_buildingMapsVenue == venue) return;
+    _buildingMapsVenue = venue;
+    _buildingMaps = const {};
+    final buildingIds = {
+      for (final b in localization.apibeaconmap.values)
+        if (b.buildingID != null) b.buildingID!,
+    };
+    unawaited(IwayVenueMaps.load(venue, buildingIds).then((maps) {
+      if (_isDisposed || _buildingMapsVenue != venue) return;
+      _buildingMaps = maps;
+      print('LocalizationEngine: iway_fusion maps for ${maps.length} of '
+          '${buildingIds.length} building(s)');
+      if (maps.isEmpty) return;
+      _positionEstimator = null;
+      // A replay in progress keeps the estimator it started with, so its
+      // result doesn't depend on when the maps happened to arrive.
+      if (!_isSimulating) resetEstimatorStream();
+    }));
   }
 
   Future<void> _startScanning() async {
@@ -825,7 +895,7 @@ class LocalizationEngine {
         ? (usable.isEmpty
             ? 'NO FIX — nothing usable reached the estimator'
             : 'NO FIX — estimator declined on ${usable.length} usable beacon(s)')
-        : 'fix ${fix.bid}/${fix.floor} on ${fix.beacons.first} (${fix.rssi})';
+        : 'fix ${fix.bid}/${fix.floor} on ${fix.beacons.isEmpty ? '-' : fix.beacons.first} (${fix.rssi})';
 
     print('sim tick: injected $injected'
         '${rejected > 0 ? ' (+$rejected rejected)' : ''}'
@@ -837,21 +907,22 @@ class LocalizationEngine {
   }
 
   /// Rebuilds the estimator behind [estimatorLocationStream], dropping its
-  /// rolling window, EMA position and floor memory. Call it when the readings
+  /// rolling window, filter state and floor memory. Call it when the readings
   /// about to arrive belong to a different walk than the ones already in it.
   void resetEstimatorStream() {
+    _estimatorStreamEstimator = _newEstimator();
+  }
+
+  /// A fresh estimator over the loaded beacon map and building maps, or null
+  /// before the beacon map is loaded.
+  IwayFusionEstimator? _newEstimator() {
     final localization = _localization;
-    _estimatorStreamEstimator = localization == null
-        ? null
-        : BLEPositionEstimator(
-            beaconDb: localization.apibeaconmap,
-            connectorAnchors: _connectorAnchors,
-            // Reads the recorded instant while a simulation is running, so the
-            // estimator's own clock reads (the connector lock's expiry, the
-            // proximity timers) advance with the recording too — not just the
-            // `now` handed to update(). Falls through to the real clock live.
-            clock: () => _simClock ?? DateTime.now(),
-          );
+    if (localization == null) return null;
+    return IwayFusionEstimator(
+      beaconDb: localization.apibeaconmap,
+      buildingMaps: _buildingMaps,
+      mode: iwayFusionMode,
+    );
   }
 
   Map<String, Map<int, Map<String, Set<String>>>>? _connectorAnchors;
@@ -861,39 +932,17 @@ class LocalizationEngine {
   Map<String, Map<int, Map<String, Set<String>>>>? get connectorAnchors =>
       _connectorAnchors;
 
-  /// Supplies `{building: {floor: {connectorId: beacon names}}}` for the lift /
-  /// escalator / stairs anchors, overriding what [BLEPositionEstimator] would
-  /// derive on its own.
+  /// Stores `{building: {floor: {connectorId: beacon names}}}` for the lift /
+  /// escalator / stairs anchors.
   ///
-  /// Left unset, the estimator reads the connector off each *beacon*
-  /// (`element.subType` and friends). Venues that tag their connectors on
-  /// landmarks instead leave those beacon fields empty, so that derivation
-  /// yields nothing and the post-floor-change connector lock never engages.
-  /// The host app knows its landmarks, so it can build the map properly and
-  /// hand it over here.
-  ///
-  /// Pass null to go back to the estimator's own derivation.
-  ///
-  /// An estimator bakes its anchors in at construction, so both are rebuilt —
-  /// which costs their rolling window and EMA state. Identical anchors are
-  /// therefore ignored rather than re-applied: this is safe to call on every
-  /// navigation start without resetting a walk in progress.
+  /// Kept for API compatibility. iway_fusion takes its connectors from each
+  /// building's lift / escalator / stairs / ramp nodes and finds their beacons
+  /// itself, so these anchors no longer change the indoor position, and
+  /// setting them no longer resets the estimators.
   void setConnectorAnchors(
       Map<String, Map<int, Map<String, Set<String>>>>? anchors) {
     if (_sameConnectorAnchors(_connectorAnchors, anchors)) return;
     _connectorAnchors = anchors;
-    // Dropped rather than rebuilt: the main loop's estimator is created lazily
-    // on its next fix, and doing it here would build one before the beacon map
-    // is necessarily loaded.
-    _positionEstimator = null;
-    resetEstimatorStream();
-    final connectors = anchors == null
-        ? 0
-        : anchors.values
-            .expand((floors) => floors.values)
-            .fold<int>(0, (n, groups) => n + groups.length);
-    print('LocalizationEngine: connector anchors set — '
-        '${anchors == null ? "cleared, estimator derives its own" : "$connectors connectors across ${anchors.length} building(s)"}');
   }
 
   bool _sameConnectorAnchors(
@@ -974,8 +1023,8 @@ class LocalizationEngine {
   Timer? _estimatorTimer;
 
   /// Dedicated estimator for [estimatorLocationStream] so its rolling-window /
-  /// EMA state stays independent of the main loop's [_positionEstimator].
-  BLEPositionEstimator? _estimatorStreamEstimator;
+  /// filter state stays independent of the main loop's [_positionEstimator].
+  IwayFusionEstimator? _estimatorStreamEstimator;
 
   /// Starts the per-second estimator loop over [bluetoothScanResults].
   ///
@@ -986,14 +1035,7 @@ class LocalizationEngine {
     if (_estimatorBleSubscription != null || _estimatorTimer != null) return;
 
     // Own estimator instance — independent state from the main loop.
-    final localization = _localization;
-    _estimatorStreamEstimator ??= localization == null
-        ? null
-        : BLEPositionEstimator(
-            beaconDb: localization.apibeaconmap,
-            connectorAnchors: _connectorAnchors,
-            clock: () => _simClock ?? DateTime.now(),
-          );
+    _estimatorStreamEstimator ??= _newEstimator();
 
     // Buffer of readings received during the current 1-second interval.
     final List<Map<String, dynamic>> buffer = [];
@@ -1220,68 +1262,64 @@ class LocalizationEngine {
     await gpsSubscription?.cancel();
   }
 
-  /// Resolves an indoor position with [BLEPositionEstimator], mapping its
-  /// [PositionResult] onto a [BeaconPointLocation].
+  /// Resolves an indoor position with [IwayFusionEstimator], mapping its
+  /// [IwayFusionFix] onto a [BeaconPointLocation].
   ///
-  /// The smoothed coordinates become [BeaconPointLocation.x]/[y]; every other
-  /// field (building, floor, lat/lon) is read from the rank-1 beacon looked up
-  /// in [InitialLocalization.apibeaconmap]. Returns `null` when the estimator
-  /// has no fix or the rank-1 beacon is not in the map.
+  /// Building, floor, coordinates and lat/lon come from the estimator; lat/lon
+  /// fall back to the rank-1 beacon's when the floor has no GPS fit. Returns
+  /// `null` when the estimator has no fix or no lat/lon can be had.
   ///
-  /// Pass [estimator] to resolve against a specific [BLEPositionEstimator]
+  /// Pass [estimator] to resolve against a specific [IwayFusionEstimator]
   /// instance (e.g. the estimator-stream's own estimator); when omitted the
   /// shared [_positionEstimator] used by the main loop is lazily created and
   /// used.
   BeaconPointLocation? _resolveWithEstimator(
       Map<String, List<MapEntry<DateTime, int>>> filteredData,
-      {BLEPositionEstimator? estimator,
+      {IwayFusionEstimator? estimator,
       DateTime? now,
       Set<String>? visibleBeacons}) {
     final localization = _localization;
     if (localization == null) return null;
 
     // Lazily build the estimator over the loaded beacon map.
-    final activeEstimator = estimator ??
-        (_positionEstimator ??= BLEPositionEstimator(
-          beaconDb: localization.apibeaconmap,
-          connectorAnchors: _connectorAnchors,
-        ));
+    final activeEstimator =
+        estimator ?? (_positionEstimator ??= _newEstimator());
+    if (activeEstimator == null) return null;
 
-    // Flatten grouped scan data into individual timestamped readings.
-    final readings = <BleReading>[];
-    filteredData.forEach((name, entries) {
-      for (final e in entries) {
-        readings.add(BleReading(name: name, rssi: e.value, timestamp: e.key));
-      }
-    });
+    // [now] is the instant this batch closed. In a simulation that is the
+    // recorded clock, so window eviction and every filter timer advance with
+    // the recording instead of with however long the phone took to get here.
+    final at = now ?? _simClock ?? DateTime.now();
+    final fix = activeEstimator.update(filteredData, now: at);
+    if (fix == null) return null;
 
-    // [now] is the instant this batch closed, and it reaches the estimator
-    // through the clock injected at construction rather than as an argument:
-    // the estimator takes its time from a single `_clock()` read per update,
-    // so setting [_simClock] before this call is what makes window eviction
-    // and the silence timers advance with the recording instead of with
-    // however long the phone took to get here. Live, that clock is the real
-    // one and [now] is null. It is still used below to stamp the fix.
-    final pos = activeEstimator.update(readings, walking: _isWalking);
-    if (pos == null) return null;
+    final rank1 = fix.rank1Beacon;
+    final rank1Beacon =
+        rank1 == null ? null : localization.apibeaconmap[rank1];
+    final latitude = fix.latitude ??
+        double.tryParse(rank1Beacon?.properties?.latitude ?? '');
+    final longitude = fix.longitude ??
+        double.tryParse(rank1Beacon?.properties?.longitude ?? '');
+    if (latitude == null || longitude == null) {
+      print('iway_fusion fix on ${fix.building}/${fix.floor} has no lat/lon '
+          '(rank-1 beacon $rank1) — dropped');
+      return null;
+    }
 
-    final rank1 = localization.apibeaconmap[pos.rank1Beacon];
-    if (rank1 == null) return null;
-
-    // Building/floor come from the estimator, not the rank-1 beacon: they are
-    // what the coordinates were actually resolved against.
     return BeaconPointLocation(
-        x: pos.smoothX.round(),
-        y: pos.smoothY.round(),
-        bid: pos.building,
-        floor: pos.floor,
-        latitude: pos.smoothLat ?? double.parse(rank1.properties!.latitude!),
-        longitude: pos.smoothLon ?? double.parse(rank1.properties!.longitude!),
-        beacons: [pos.rank1Beacon],
-        rssi: pos.rank1Rssi.toDouble(),
-        bestFloor: pos.floor,
-        pendingFloor: pos.pendingFloor,
-        timeStamp: now ?? DateTime.now(),
+        x: fix.x.round(),
+        y: fix.y.round(),
+        bid: fix.building,
+        floor: fix.floor,
+        latitude: latitude,
+        longitude: longitude,
+        beacons: [if (rank1 != null) rank1],
+        rssi: fix.rank1Rssi,
+        bestFloor: fix.floor,
+        // iway_fusion has no pending-floor state: a floor change is either
+        // committed or, on a lift / escalator, held at the connector.
+        pendingFloor: null,
+        timeStamp: at,
         visibleBeacons: visibleBeacons);
   }
 
