@@ -88,6 +88,13 @@ class LocalizationEngine {
   final bool _skipAdapterSetup;
   final LocalizationMode localizationMode;
   final DateTime? stopAt;
+
+  /// Whether this engine streams its positions to the backend itself, over
+  /// [wsService] (`send-tracking`, keyed by the device id). A host that sends
+  /// positions on its own channel, such as the Porter worker sending them
+  /// under the signed-in user's id, turns this off so each position isn't
+  /// sent twice. Locations are still emitted on [userLocation].
+  final bool reportTracking;
   final String? _baseURL;
   final List<Beacon>? _beacons;
 
@@ -178,6 +185,9 @@ class LocalizationEngine {
   /// [beacons] supplies the venue's beacons instead of fetching them; the
   /// background service passes them, because its isolate must not open the
   /// cache the main isolate uses.
+  ///
+  /// [reportTracking] `false` keeps the engine off the tracking socket
+  /// entirely: nothing is sent, and the socket isn't opened.
   LocalizationEngine(
     String venueName, {
     String? baseURL,
@@ -187,6 +197,7 @@ class LocalizationEngine {
     this.localizationMode = LocalizationMode.bothGPSandBLE,
     this.stopAt,
     this.surroundingDeviceScanInterval = const Duration(seconds: 10),
+    this.reportTracking = true,
   })  : _skipAdapterSetup = skipAdapterSetup,
         _baseURL = baseURL,
         _beacons = beacons {
@@ -218,7 +229,7 @@ class LocalizationEngine {
       return;
     }
     _locationLoopTask = _getCurrentLocation(runId: _runId);
-    unawaited(_trackUserLocation());
+    if (reportTracking) unawaited(_trackUserLocation());
   }
 
   static void setFloorConfig(
@@ -248,7 +259,7 @@ class LocalizationEngine {
     _gpsBuffer.clear();
 
     // Ensure the WebSocket is connected (no-op if it already is)
-    wsService.connect();
+    if (reportTracking) wsService.connect();
 
     // Reinitialize
     await init(venueName: venueName);
@@ -506,7 +517,9 @@ class LocalizationEngine {
     await _locationLoopTask;
     _locationLoopTask = null;
 
-    wsService.disconnect();
+    // The socket is shared by every engine in the isolate; one that never
+    // used it must not close it under another that does.
+    if (reportTracking) wsService.disconnect();
 
     await _bleController.close();
     await _gpsController.close();

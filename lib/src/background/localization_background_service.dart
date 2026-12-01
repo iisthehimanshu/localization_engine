@@ -36,6 +36,7 @@ class LocalizationBackgroundService {
     LocalizationMode mode = LocalizationMode.bothGPSandBLE,
     Duration? duration,
     Duration surroundingDeviceScanInterval = const Duration(seconds: 10),
+    bool reportTracking = true,
   }) async {
     final normalizedVenueName = venueName.trim();
     if (normalizedVenueName.isEmpty) {
@@ -82,6 +83,7 @@ class LocalizationBackgroundService {
       stopAt: duration == null ? null : DateTime.now().add(duration),
       surroundingDeviceScanInterval: surroundingDeviceScanInterval,
       beacons: beacons,
+      reportTracking: reportTracking,
     );
     await _writeConfiguration(configuration);
 
@@ -95,6 +97,7 @@ class LocalizationBackgroundService {
         stopAt: configuration.stopAt,
         surroundingDeviceScanInterval:
             configuration.surroundingDeviceScanInterval,
+        reportTracking: configuration.reportTracking,
       );
       return;
     }
@@ -199,6 +202,7 @@ class LocalizationBackgroundService {
         stopAt: configuration.stopAt,
         surroundingDeviceScanInterval:
             configuration.surroundingDeviceScanInterval,
+        reportTracking: configuration.reportTracking,
       );
     }
     return configuration;
@@ -332,6 +336,7 @@ Future<void> _runBackgroundService(ServiceInstance service) async {
     skipAdapterSetup: true,
     stopAt: configuration.stopAt,
     surroundingDeviceScanInterval: configuration.surroundingDeviceScanInterval,
+    reportTracking: configuration.reportTracking,
   );
 }
 

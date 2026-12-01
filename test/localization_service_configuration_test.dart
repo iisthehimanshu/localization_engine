@@ -25,6 +25,27 @@ void main() {
           restored.surroundingDeviceScanInterval, const Duration(seconds: 25));
     });
 
+    test('carries reportTracking, defaulting to on for older saves', () {
+      const off = LocalizationServiceConfiguration(
+        venueName: 'DEPwd',
+        mode: LocalizationMode.bothGPSandBLE,
+        reportTracking: false,
+      );
+      final restored = LocalizationServiceConfiguration.fromJson(
+        jsonDecode(jsonEncode(off.toJson())) as Map<String, Object?>,
+      );
+      expect(restored.reportTracking, isFalse);
+
+      final saved = off.toJson()..remove('reportTracking');
+      expect(LocalizationServiceConfiguration.fromJson(saved).reportTracking, isTrue);
+
+      expect(
+        () => LocalizationServiceConfiguration.fromJson(
+            off.toJson()..['reportTracking'] = 'no'),
+        throwsFormatException,
+      );
+    });
+
     test('carries the venue beacons to the background isolate', () {
       const configuration = LocalizationServiceConfiguration(
         venueName: 'IITDelhi',

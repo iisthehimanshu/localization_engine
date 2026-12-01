@@ -121,6 +121,7 @@ LocalizationEngine(
   bool skipAdapterSetup = false,
   LocalizationMode localizationMode = LocalizationMode.bothGPSandBLE,
   Duration surroundingDeviceScanInterval = const Duration(seconds: 10),
+  bool reportTracking = true,
 })
 ```
 
@@ -132,6 +133,7 @@ LocalizationEngine(
 | `skipAdapterSetup` | `bool`                                         | Skip permission and adapter prompts when a foreground isolate has already completed setup. Native scans still follow `localizationMode`. |
 | `localizationMode` | `LocalizationMode`                             | Select GPS only, BLE only, or both. Defaults to `bothGPSandBLE`. |
 | `surroundingDeviceScanInterval` | `Duration` | Positive RSSI aggregation window for non-`IW` BLE advertisers. Defaults to 10 seconds. |
+| `reportTracking` | `bool` | Send positions to the backend on the engine's own `send-tracking` socket (keyed by device id). Defaults to `true`; pass `false` when the host sends positions itself, so each one isn't sent twice. Also accepted by `LocalizationBackgroundService.start`. |
 
 Constructing the engine triggers, in order:
 
@@ -139,7 +141,7 @@ Constructing the engine triggers, in order:
 2. Venue beacon-map fetch when BLE is selected.
 3. Native scans and event streams for only the selected sensors.
 4. The location resolution loop.
-5. WebSocket connection for live tracking.
+5. WebSocket connection for live tracking (skipped with `reportTracking: false`).
 
 ### Surrounding BLE devices
 

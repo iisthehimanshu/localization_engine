@@ -9,6 +9,7 @@ class LocalizationServiceConfiguration {
     this.stopAt,
     this.surroundingDeviceScanInterval = const Duration(seconds: 10),
     this.beacons,
+    this.reportTracking = true,
   });
 
   final String venueName;
@@ -23,6 +24,9 @@ class LocalizationServiceConfiguration {
   /// when the mode doesn't use BLE.
   final List<Map<String, dynamic>>? beacons;
 
+  /// See `LocalizationEngine.reportTracking`.
+  final bool reportTracking;
+
   Map<String, Object?> toJson() => <String, Object?>{
         'venueName': venueName,
         'baseUrl': baseUrl,
@@ -31,6 +35,7 @@ class LocalizationServiceConfiguration {
         'surroundingDeviceScanIntervalMs':
             surroundingDeviceScanInterval.inMilliseconds,
         'beacons': beacons,
+        'reportTracking': reportTracking,
       };
 
   factory LocalizationServiceConfiguration.fromJson(
@@ -43,6 +48,8 @@ class LocalizationServiceConfiguration {
     final surroundingIntervalMilliseconds =
         json['surroundingDeviceScanIntervalMs'] ?? 10000;
     final beacons = json['beacons'];
+    // Absent in configurations saved before the switch existed.
+    final reportTracking = json['reportTracking'] ?? true;
 
     if (venueName is! String || venueName.trim().isEmpty) {
       throw const FormatException('venueName must be a non-empty string.');
@@ -63,6 +70,9 @@ class LocalizationServiceConfiguration {
       );
     }
 
+    if (reportTracking is! bool) {
+      throw const FormatException('reportTracking must be a boolean.');
+    }
     if (beacons != null &&
         (beacons is! List || beacons.any((b) => b is! Map))) {
       throw const FormatException('beacons must be a list of objects or null.');
@@ -87,6 +97,7 @@ class LocalizationServiceConfiguration {
       beacons: beacons == null
           ? null
           : [for (final b in beacons as List) Map<String, dynamic>.from(b as Map)],
+      reportTracking: reportTracking,
     );
   }
 }
