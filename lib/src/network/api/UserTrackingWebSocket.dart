@@ -45,7 +45,9 @@ class TrackingPayload {
 ///
 /// Every point is first written to the on-device [TrackingQueue]. When a
 /// connection opens, whatever was queued before it (the offline backlog) is
-/// posted through [TrackingBulkApi]; points after that stream over the socket.
+/// moved to a separate backlog that is posted only through [TrackingBulkApi],
+/// even if a request fails. Points after that stream over the socket without
+/// waiting for the backlog.
 /// A point leaves the queue only once delivery is proven: a 2xx bulk response,
 /// a server ack, or, for servers that don't ack, the Engine.IO heartbeat (see
 /// [_onServerPing]). Whatever is unproven when the connection drops is re-sent
@@ -56,8 +58,16 @@ class WebSocketService {
 
   IO.Socket? _socket;
 
-  /// Encoded payloads awaiting proof of delivery, oldest first. Mirrors
-  /// [TrackingQueue] and is loaded from it on first use.
+  /// Encoded payloads awaiting delivery through the bulk API, oldest first.
+  /// Never sent over the socket.
+  final List<String> _backlog = [];
+
+  /// Sequence number of `_backlog[0]`.
+  int _backlogHeadSeq = 0;
+
+  /// Encoded live payloads awaiting proof of socket delivery, oldest first.
+  /// Together with [_backlog] it mirrors [TrackingQueue], and it is loaded
+  /// from it on first use.
   List<String>? _outbox;
   Future<List<String>>? _outboxLoad;
 
@@ -71,15 +81,15 @@ class WebSocketService {
   /// server ping; null until the first ping on this connection.
   int? _pongedSeq;
 
-  /// Set when a connection opens; the next pump marks everything queued so far
-  /// as backlog for the bulk API.
+  /// Set when a connection opens; the next pump moves everything queued so
+  /// far into the backlog for the bulk API.
   bool _backlogPending = false;
 
-  /// End (exclusive) of the backlog to post via [TrackingBulkApi]. The socket
-  /// only emits once the head of the outbox has passed it.
-  int _backlogEnd = 0;
-
   bool _uploading = false;
+
+  /// Set when a bulk upload fails. No further bulk attempts are made in this
+  /// app run; the backlog stays on the device for the next launch.
+  bool _bulkFailed = false;
 
   /// Connect to the WebSocket server. Calling it again while a socket exists
   /// is a no-op; the socket reconnects on its own for as long as it takes.
@@ -154,9 +164,11 @@ class WebSocketService {
     final outbox = await _loadOutbox();
     outbox.add(jsonEncode(payload.toJson()));
 
-    final overflow = outbox.length - TrackingQueue.maxLength;
+    final overflow = _backlog.length + outbox.length - TrackingQueue.maxLength;
     if (overflow > 0) {
-      _dropHead(overflow);
+      final fromBacklog = min(overflow, _backlog.length);
+      _dropBacklogHead(fromBacklog);
+      _dropHead(overflow - fromBacklog);
       print('[WebSocket] ⚠️ Queue full. Dropped $overflow oldest events.');
     }
 
@@ -171,22 +183,23 @@ class WebSocketService {
         TrackingQueue.load().then((entries) => _outbox = entries);
   }
 
-  /// Delivers the outbox in order: the backlog through the bulk API, then
-  /// every entry not yet written on the current connection over the socket.
+  /// Starts a bulk upload of the backlog if one isn't running, and writes
+  /// every outbox entry not yet written on the current connection to the
+  /// socket.
   Future<void> _pump() async {
     final outbox = await _loadOutbox();
     final socket = _socket;
     // A disconnected socket buffers emits in memory and replays them on
     // reconnect, which would duplicate the outbox resend.
-    if (socket == null || !socket.connected || _uploading) return;
+    if (socket == null || !socket.connected) return;
 
     if (_backlogPending) {
       _backlogPending = false;
-      _backlogEnd = _headSeq + outbox.length;
+      _backlog.addAll(outbox);
+      _dropHead(outbox.length);
     }
-    if (_headSeq < _backlogEnd) {
-      await _uploadBacklog(outbox);
-      return _pump();
+    if (_backlog.isNotEmpty && !_uploading && !_bulkFailed) {
+      unawaited(_uploadBacklog());
     }
 
     while (_inFlight < outbox.length) {
@@ -200,26 +213,27 @@ class WebSocketService {
   }
 
   /// Posts the backlog in batches, dropping each batch once the server accepts
-  /// it. If a request fails, the rest of the backlog goes over the socket
-  /// instead, which proves delivery its own way.
-  Future<void> _uploadBacklog(List<String> outbox) async {
+  /// it. If a request fails, the rest stays queued on the device and bulk
+  /// upload stops until the app is next launched.
+  Future<void> _uploadBacklog() async {
     _uploading = true;
     try {
-      while (_headSeq < _backlogEnd && outbox.isNotEmpty) {
-        final count = min(min(_backlogEnd - _headSeq, outbox.length),
-            TrackingBulkApi.maxBatch);
-        final seqEnd = _headSeq + count;
+      while (_backlog.isNotEmpty) {
+        final count = min(_backlog.length, TrackingBulkApi.maxBatch);
+        final seqEnd = _backlogHeadSeq + count;
         final batch = [
-          for (final encoded in outbox.take(count))
+          for (final encoded in _backlog.take(count))
             jsonDecode(encoded) as Map<String, dynamic>,
         ];
         if (!await TrackingBulkApi.upload(batch)) {
-          print('[WebSocket] ⚠️ Bulk upload failed. Sending backlog over the socket.');
-          _backlogEnd = _headSeq;
+          print('[WebSocket] ⚠️ Bulk upload failed. Backlog kept until next launch.');
+          _bulkFailed = true;
           return;
         }
         print('[WebSocket] 🚀 Uploaded ${batch.length} queued events');
-        _confirm(seqEnd);
+        // Entries dropped for overflow during the request shift the head.
+        _dropBacklogHead(min(seqEnd - _backlogHeadSeq, _backlog.length));
+        _persist();
       }
     } finally {
       _uploading = false;
@@ -254,8 +268,14 @@ class WebSocketService {
     _inFlight = max(0, _inFlight - count);
   }
 
+  void _dropBacklogHead(int count) {
+    if (count <= 0) return;
+    _backlog.removeRange(0, count);
+    _backlogHeadSeq += count;
+  }
+
   void _persist() {
-    unawaited(TrackingQueue.save(_outbox!));
+    unawaited(TrackingQueue.save([..._backlog, ..._outbox!]));
   }
 
   /// Nothing written on a dead connection is proven delivered; resend it all.
