@@ -491,8 +491,13 @@ class LocalizationEngine {
   Future<void> dispose() async {
     if (_isDisposed) return;
     _isDisposed = true;
-    _isScanning = false;
     _runId++;
+
+    // Stop the native BLE scan and GPS updates. Cancelling the Dart
+    // subscriptions below only detaches the event sinks; the native side
+    // keeps scanning (GPS at 1 Hz) until told to stop.
+    if (_isScanning) await _stopScanning();
+    _isScanning = false;
 
     await _trackingSubscription?.cancel();
     _trackingSubscription = null;
